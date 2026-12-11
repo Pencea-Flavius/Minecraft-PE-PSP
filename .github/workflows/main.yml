@@ -1,0 +1,29 @@
+name: Build PSP Homebrew
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure with psp-cmake
+        run: |
+          mkdir build && cd build
+          psp-cmake ..
+
+      - name: Build EBOOT
+        run: cmake --build build
+
+      - name: Upload EBOOT artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: psp-build
+          path: build/EBOOT.PBP
