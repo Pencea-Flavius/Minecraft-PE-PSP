@@ -1,0 +1,1294 @@
+diff --git a/Makefile b/Makefile
+index e3f8155..d66043b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -219,7 +219,9 @@ OBJS = \
+ 	src/world/level/levelgen/feature_spring.o \
+ 	src/world/level/levelgen/feature_lake.o \
+ 	src/world/level/levelgen/feature_snow.o \
+-	src/world/level/levelgen/caves.o
++	src/world/level/levelgen/caves.o \
++	src/world/level/dimension/dimension.o \
++	src/world/level/dimension/dimension_gen.o
+ 
+ INCDIR = src
+ # -MMD -MP: gcc writes a .d file next to every .o listing the headers that
+diff --git a/README.md b/README.md
+index da4e040..d2a7685 100644
+--- a/README.md
++++ b/README.md
+@@ -93,6 +93,20 @@ next to the EBOOT.
+ Keep `EBOOT.PBP` and `data/` together; textures and sounds load from `data/`
+ next to the EBOOT.
+ 
++## Nether and End
++
++| To get there | Build this |
++|---|---|
++| Nether | an obsidian frame (inside 2x3 up to 8x8, corners optional), lit with flint and steel; stand in it for 4 seconds |
++| End | 12 glowstone blocks around a flat 3x3 hole, flint and steel inside the ring; step in |
++
++The End's way home is the portal in the middle of the island. Dying in either
++place respawns you in the overworld. Each dimension is saved in its own folder
++inside the world (`DIM-1/`, `DIM1/`).
++
++Not included: ghasts, blazes, endermen and the Ender Dragon. The Nether spawns
++zombie pigmen only, and the End uses sandstone where Java Edition has End stone.
++
+ ## World border
+ 
+ Worlds have a fixed size, and past their edge the port draws what Legacy Console
+diff --git a/src/client/player/player.cpp b/src/client/player/player.cpp
+index 1f847da..3004332 100644
+--- a/src/client/player/player.cpp
++++ b/src/client/player/player.cpp
+@@ -1,4 +1,5 @@
+ 
++#include "world/level/dimension/dimension.h"
+ #include "client/player/player.h"
+ #include "client/gui/screens/screen.h"
+ #include "client/gui/screens/control_scheme.h"
+@@ -77,6 +78,11 @@ void playerRespawn() {
+     p->deathTime = 0; p->hurtTime = 0; p->invulnerableTime = 0;
+     p->onFire = 0;
+ 
++    if (Dimension::current() != Dimension::OVERWORLD) {
++        Dimension::request(Dimension::OVERWORLD, Dimension::ARRIVE_SPAWN);
++        return;
++    }
++
+     g_level.validateSpawn();
+     int sx = p->hasRespawnPosition() ? p->respawnX : g_level.spawnX;
+     int sy = p->hasRespawnPosition() ? p->respawnY : g_level.spawnY;
+@@ -101,10 +107,23 @@ void releaseWorldAndPlayer() {
+     g_worldBuilt = false;
+ }
+ 
++void unloadWorldForTravel() {
++    g_invOpen = g_craftOpen = g_armorOpen = g_furnaceOpen = false;
++    g_uiParentIsInventory = false;
++    chestClose();
++    signStopEdit();
++    g_deadScreen = false;
++    g_paused = false;
++    extern MiningState g_mining;
++    g_mining.active = false; g_mining.progress = 0.0f;
++    releaseWorldAndPlayer();
++}
++
+ void quitToMenuNoSave(MenuState& s) {
+     g_saveRequested = false;
+     g_isoMapRequested = false;
+     g_quitAfterSave = false;
++    Dimension::cancel();
+     g_invOpen = false;
+     g_craftOpen = false;
+     g_armorOpen = false;
+@@ -158,6 +177,7 @@ static void runTicks(MenuState& s, unsigned int btn, unsigned char lx, unsigned
+     for (int i = 0; i < ticks; i++) {
+         profBegin(PROF_TPLAYER);
+         if (g_level.player) g_level.player->aiStep(btn, lx, ly, rx, ry);
++        Dimension::tickPlayer();
+         profEnd(PROF_TPLAYER);
+ 
+         g_world.simTick = true;
+diff --git a/src/client/player/player.h b/src/client/player/player.h
+index ba3273b..3d15731 100644
+--- a/src/client/player/player.h
++++ b/src/client/player/player.h
+@@ -39,6 +39,7 @@ extern bool g_quitAfterSave;
+ void playerRespawn();
+ 
+ void releaseWorldAndPlayer();
++void unloadWorldForTravel();
+ void quitToMenuNoSave(MenuState& s);
+ 
+ #endif
+diff --git a/src/client/renderer/render.cpp b/src/client/renderer/render.cpp
+index 06367a3..8c364f6 100644
+--- a/src/client/renderer/render.cpp
++++ b/src/client/renderer/render.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "client/skin/skin_pack.h"
+ #include "client/renderer/render.h"
+ #include "platform/dcache.h"
+@@ -192,6 +193,12 @@ float g_camYawNow = 0.0f;
+ static float g_camPitchNow = 0.0f;
+ 
+ static void updateDayColors(float alpha) {
++    if (Dimension::current() != Dimension::OVERWORLD) {
++        // ABGR: dark red for the Nether, near-black purple for the End.
++        g_skyColorNow = (Dimension::current() == Dimension::NETHER) ? 0xFF080830u : 0xFF180A10u;
++        g_skyDomeColorNow = g_voidColorNow = g_skyColorNow;
++        return;
++    }
+     float td = worldTimeOfDay(g_world.dayTime, alpha);
+     float c = cosf(td * 2.0f * 3.14159265f);
+ 
+@@ -1271,6 +1278,25 @@ static void isoMapProgress(int pct) {
+     sceDisplayWaitVblankStart();
+ }
+ 
++// Loads the dimension recorded in level.dat, or the one being travelled to.
++static bool s_justTravelled = false;
++static bool loadSavedWorld(World* w, const char* dir) {
++    const bool travelling = Dimension::pending();
++    Dimension::set(travelling ? Dimension::target() : LevelStorage::readDimension(dir));
++
++    long s2; int gt;
++    if (!LevelStorage::load(w, dir, &s2, &gt)) { Dimension::cancel(); return false; }
++
++    if (travelling) {
++        Dimension::arrive(w);
++        LevelStorage::markPlayerPosValid();
++        // Saved once the inventory is back on the player: writing level.dat
++        // here would store an empty one.
++        s_justTravelled = true;
++    }
++    return true;
++}
++
+ void gameRender(MenuState& s) {
+ 
+     if (g_worldBuilt && g_isoMapRequested && !g_saveRequested && !g_photoPending) {
+@@ -1318,6 +1344,8 @@ void gameRender(MenuState& s) {
+         return;
+     }
+     static bool s_iconShotDone = false;
++    // Leaving a dimension starts with an ordinary save.
++    if (g_worldBuilt && Dimension::pending()) g_saveRequested = true;
+     if (g_worldBuilt && g_saveRequested && !s_iconShotDone && !g_photoPending) {
+         s_iconShotDone = true;
+         const char* iconDir = LevelStorage::getActiveDir();
+@@ -1386,6 +1414,11 @@ void gameRender(MenuState& s) {
+                 quitToMenuNoSave(s);
+                 s.screen = SCREEN_TITLE;
+             }
++            else if (Dimension::pending()) {
++                // Unload everything; the loader below brings in the target.
++                unloadWorldForTravel();
++                g_genStage = GS_IDLE;
++            }
+         }
+         return;
+     }
+@@ -1453,11 +1486,12 @@ void gameRender(MenuState& s) {
+             int thid = sceKernelCreateThread("terrain_gen", [](SceSize args, void* argp) -> int {
+                 TerrainArgs* a = (TerrainArgs*)argp;
+                 if (LevelStorage::hasSave(a->dir)) {
+-                    long s2; int gt;
+-
+-                    if (!LevelStorage::load(a->w, a->dir, &s2, &gt)) g_worldAllocFailed = true;
++                    if (!loadSavedWorld(a->w, a->dir))
++                        g_worldAllocFailed = true;
+                     g_loadedFromDisk = true;
+                 } else {
++                    Dimension::cancel();
++                    Dimension::set(Dimension::OVERWORLD);
+                     if (!worldInitTerrain(a->w, a->seed, a->worldType)) g_worldAllocFailed = true;
+ 
+                     { int sx, sz, feetY; worldFindSpawn(a->w, &sx, &sz, &feetY);
+@@ -1480,10 +1514,12 @@ void gameRender(MenuState& s) {
+             } else {
+ 
+                 if (LevelStorage::hasSave(tArgs.dir)) {
+-                    long s2; int gt;
+-                    if (!LevelStorage::load(&g_world, tArgs.dir, &s2, &gt)) g_worldAllocFailed = true;
++                    if (!loadSavedWorld(&g_world, tArgs.dir))
++                        g_worldAllocFailed = true;
+                     g_loadedFromDisk = true;
+                 } else {
++                    Dimension::cancel();
++                    Dimension::set(Dimension::OVERWORLD);
+                     if (!worldInitTerrain(&g_world, seedVal, LevelStorage::getActiveWorldType()))
+                         g_worldAllocFailed = true;
+ 
+@@ -1558,7 +1594,7 @@ void gameRender(MenuState& s) {
+                 int gamemode = (s.worldSelected >= 0 && s.worldSelected < s.worlds.count)
+                              ? s.worlds.gameModes[s.worldSelected] : 1;
+ 
+-                int forced = activeLevelSource().forcedGameType();
++                int forced = levelSourceFor(LevelStorage::getActiveWorldType()).forcedGameType();
+                 if (forced >= 0) gamemode = forced;
+                 gameModeInit(gamemode);
+ 
+@@ -1566,6 +1602,8 @@ void gameRender(MenuState& s) {
+                 itemHandSnapEquip();
+ 
+                 if (freshWorld) MobSpawner::populateInitial(&g_level);
++
++                if (s_justTravelled) { s_justTravelled = false; g_saveRequested = true; }
+             }
+             return;
+ 
+@@ -1840,12 +1878,14 @@ void gameRender(MenuState& s) {
+         const bool eyeSubmerged = liquidEyeFog((int)floorf(px0), (int)floorf(py0),
+                                                (int)floorf(pz0), &mN, &mF, &mC);
+         skyBackdrop(eyeSubmerged ? mC : g_skyColorNow);
+-        if (!eyeSubmerged) renderSky(px0, py0, pz0);
++        if (Dimension::current() == Dimension::OVERWORLD) {
++            if (!eyeSubmerged) renderSky(px0, py0, pz0);
+ 
+-        renderSunOrMoon(a, true,  px0, py0, pz0);
+-        renderSunOrMoon(a, false, px0, py0, pz0);
+-        renderStars(a, px0, py0, pz0);
+-        if (!eyeSubmerged) renderSkyVoid(px0, py0, pz0);
++            renderSunOrMoon(a, true,  px0, py0, pz0);
++            renderSunOrMoon(a, false, px0, py0, pz0);
++            renderStars(a, px0, py0, pz0);
++            if (!eyeSubmerged) renderSkyVoid(px0, py0, pz0);
++        }
+         sceGumMatrixMode(GU_PROJECTION);
+         sceGumPopMatrix();
+ 
+@@ -1938,7 +1978,7 @@ void gameRender(MenuState& s) {
+     guGlobalsCheck(GU_PHASE_ENTITY);
+     profEnd(PROF_ENTITY);
+ 
+-    if (g_worldBuilt && g_cloudMode) {
++    if (g_worldBuilt && g_cloudMode && Dimension::current() == Dimension::OVERWORLD) {
+         loadWorldView(ex, ey, ez, ctrX, ctrY, ctrZ, roll, 0.0f, 0.0f, 0.0f);
+         renderCloudPass(a, px0, py0, pz0);
+         loadWorldView(ex, ey, ez, ctrX, ctrY, ctrZ, roll, g_relBaseX, g_relBaseY, g_relBaseZ);
+diff --git a/src/client/renderer/tile/mesh_block.cpp b/src/client/renderer/tile/mesh_block.cpp
+index d099691..4fb1076 100644
+--- a/src/client/renderer/tile/mesh_block.cpp
++++ b/src/client/renderer/tile/mesh_block.cpp
+@@ -550,7 +550,8 @@ int meshPass(const World* w, int ox, int oz, int y0, int y1, ChunkVertex* out, i
+                 (id == BLOCK_TOPSNOW && nb == BLOCK_TOPSNOW) ||
+                 (id == BLOCK_CACTUS && nb == BLOCK_CACTUS) ||
+                 (id == BLOCK_GLASS && nb == BLOCK_GLASS) ||
+-                (id == BLOCK_ICE && nb == BLOCK_ICE)) continue;
++                (id == BLOCK_ICE && nb == BLOCK_ICE) ||
++                (id == BLOCK_PORTAL && nb == BLOCK_PORTAL)) continue;
+ 
+             if (out) {
+                 int col, row; unsigned int tint;
+@@ -817,7 +818,8 @@ int meshSectionSink(const World* w, int ox, int oz, int y0, int y1,
+                 (id == BLOCK_TOPSNOW && nb == BLOCK_TOPSNOW) ||
+                 (id == BLOCK_CACTUS && nb == BLOCK_CACTUS) ||
+                 (id == BLOCK_GLASS && nb == BLOCK_GLASS) ||
+-                (id == BLOCK_ICE && nb == BLOCK_ICE)) continue;
++                (id == BLOCK_ICE && nb == BLOCK_ICE) ||
++                (id == BLOCK_PORTAL && nb == BLOCK_PORTAL)) continue;
+ 
+             int col, row; unsigned int tint;
+             tileForBlock(id, blockData, f, &col, &row, &tint);
+diff --git a/src/world/item/bucket_item.cpp b/src/world/item/bucket_item.cpp
+index 5753c7c..3ade6f4 100644
+--- a/src/world/item/bucket_item.cpp
++++ b/src/world/item/bucket_item.cpp
+@@ -1,4 +1,5 @@
+ 
++#include "world/level/dimension/dimension.h"
+ #include "world/item/bucket_item.h"
+ #include "world/item/item_instance.h"
+ #include "world/entity/player.h"
+@@ -31,6 +32,11 @@ bool BucketItem::emptyBucket(World* world, int type, int x, int y, int z) {
+ 
+     if (liquidStopsWater(old)) return false;
+ 
++    if (isWaterId((unsigned char)type) && Dimension::current() == Dimension::NETHER) {
++        g_level.playSound(x + 0.5f, y + 0.5f, z + 0.5f, "random.fizz", 0.5f, 2.6f);
++        return true;
++    }
++
+     worldSetBlockAndData(world, x, y, z, (unsigned char)type, 0);
+     worldScheduleTick(world, x, y, z, (unsigned char)type,
+                       liquidTickDelay((unsigned char)type));
+diff --git a/src/world/item/tile_item.cpp b/src/world/item/tile_item.cpp
+index f3bae6e..d5d43ea 100644
+--- a/src/world/item/tile_item.cpp
++++ b/src/world/item/tile_item.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "world/inventory/inventory.h"
+ #include "world/item/tile_item.h"
+ #include "world/item/item_instance.h"
+@@ -203,7 +204,10 @@ bool FlintAndSteelItem::useOn(ItemInstance*, Player* player, World* w, int x, in
+     int fx = x + kFaceNeighbor[face][0];
+     int fy = y + kFaceNeighbor[face][1];
+     int fz = z + kFaceNeighbor[face][2];
+-    if (worldBlock(w, fx, fy, fz) == BLOCK_AIR && fireMayPlace(w, fx, fy, fz)) {
++    if (worldBlock(w, fx, fy, fz) == BLOCK_AIR && Dimension::tryLight(w, fx, fy, fz)) {
++        g_level.playSound(fx + 0.5f, fy + 0.5f, fz + 0.5f, "fire.ignite", 1.0f, 0.8f);
++    }
++    else if (worldBlock(w, fx, fy, fz) == BLOCK_AIR && fireMayPlace(w, fx, fy, fz)) {
+         firePlace(w, fx, fy, fz);
+ 
+         g_level.playSound(fx + 0.5f, fy + 0.5f, fz + 0.5f, "fire.ignite", 1.0f,
+diff --git a/src/world/level/block_store.cpp b/src/world/level/block_store.cpp
+index dfaf7fd..a35ed6d 100644
+--- a/src/world/level/block_store.cpp
++++ b/src/world/level/block_store.cpp
+@@ -133,6 +133,28 @@ void blockColumnGet(const World* w, int x, int z, unsigned char* out128) {
+     }
+ }
+ 
++void blockChunkCompact(World* w, int cx, int cz) {
++    if (!worldReady(w, cx * 16, cz * 16)) return;
++    for (int y0 = 0; y0 < WORLD_H; y0 += SECTION_SY) {
++        BlockSection* s = &w->bsec[bsSection(w, cx * 16, y0, cz * 16)];
++        if (!s->page) continue;
++        const unsigned char first = worldBlock(w, cx * 16, y0, cz * 16);
++        bool same = true;
++        for (int i = 0; same && i < BS_CELLS; i++) {
++            const unsigned char id = s->palN ? s->pal[(s->page[i >> 1] >> ((i & 1) << 2)) & 0x0F]
++                                             : s->page[i];
++            same = (id == first);
++        }
++        if (!same) continue;
++        w->blockPages--;
++        w->blockPageBytes -= s->palN ? BS_PAL_PAGE : BS_CELLS;
++        free(s->page);
++        s->page = 0;
++        s->palN = 0;
++        s->uniform = first;
++    }
++}
++
+ void blockColumnPut(World* w, int x, int z, const unsigned char* in128) {
+     if (!worldReady(w, x, z)) return;
+ 
+diff --git a/src/world/level/chunk/chunk.cpp b/src/world/level/chunk/chunk.cpp
+index b3517c2..b184db6 100644
+--- a/src/world/level/chunk/chunk.cpp
++++ b/src/world/level/chunk/chunk.cpp
+@@ -1,4 +1,5 @@
+ 
++#include "world/level/dimension/dimension.h"
+ #include "world/level/chunk/chunk.h"
+ #include "world/level/tile/tiles.h"
+ 
+@@ -21,6 +22,9 @@ void chunkInitBrightRamp(void) {
+         if (b > 1.0f) b = 1.0f;
+         if (b < 0.0f) b = 0.0f;
+ 
++        // The Nether has no sky, so it gets a floor of ambient light.
++        if (Dimension::current() == Dimension::NETHER) b = 0.3f + b * 0.7f;
++
+         b = brightGammaApply(b, g_brightGamma);
+         unsigned int c = (unsigned int)(b * 255.0f + 0.5f);
+         g_brightColor[i] = 0xFF000000u | (c << 16) | (c << 8) | c;
+diff --git a/src/world/level/chunk/chunk.h b/src/world/level/chunk/chunk.h
+index 95c5603..7f7cadf 100644
+--- a/src/world/level/chunk/chunk.h
++++ b/src/world/level/chunk/chunk.h
+@@ -60,6 +60,7 @@ enum { BLOCK_AIR = 0,
+        BLOCK_CLAY = 82,
+        BLOCK_REEDS = 83,
+        BLOCK_FENCE = 85, BLOCK_NETHERRACK = 87, BLOCK_GLOWSTONE = 89,
++       BLOCK_PORTAL = 90,
+        BLOCK_CAKE = 92,
+ 
+        BLOCK_INVISIBLE_BEDROCK = 95,
+diff --git a/src/world/level/dimension/dimension.cpp b/src/world/level/dimension/dimension.cpp
+new file mode 100644
+index 0000000..bfbb008
+--- /dev/null
++++ b/src/world/level/dimension/dimension.cpp
+@@ -0,0 +1,267 @@
++#include "world/level/dimension/dimension.h"
++#include "world/level/dimension/dimension_gen.h"
++#include "world/level/world.h"
++#include "world/level/level.h"
++#include "world/level/chunk/chunk.h"
++#include "world/entity/local_player.h"
++#include "world/inventory/inventory.h"
++#include "client/player/player_state.h"
++
++#include <pspiofilemgr.h>
++#include <stdio.h>
++#include <math.h>
++
++extern void guiChatMessage(const char* msg);
++
++namespace Dimension {
++
++static int     s_current = OVERWORLD;
++static bool    s_pending = false;
++static int     s_target = OVERWORLD;
++static Arrival s_how = ARRIVE_SPAWN;
++static int     s_portalTicks = 0;
++static bool    s_mustLeave = false;
++
++int  current()    { return s_current; }
++void set(int dim) { s_current = (dim == NETHER || dim == END) ? dim : OVERWORLD; }
++
++void folder(const char* root, int dim, char* out, size_t cap) {
++    if (dim == OVERWORLD) { snprintf(out, cap, "%s", root); return; }
++    snprintf(out, cap, "%s/DIM%d", root, dim);
++    sceIoMkdir(out, 0777);
++}
++
++void request(int dim, Arrival how) {
++    if (s_pending) return;
++    s_pending = true;
++    s_target = dim;
++    s_how = how;
++}
++bool pending() { return s_pending; }
++int  target()  { return s_target; }
++void cancel()  { s_pending = false; s_portalTicks = 0; s_mustLeave = false; }
++
++// ---- building blocks -------------------------------------------------------
++
++static void put(World* w, int x, int y, int z, unsigned char id, unsigned char data = 0) {
++    if (y < 0 || y >= WORLD_H || x < 0 || z < 0 || x >= WORLD_W || z >= WORLD_D) return;
++    if (!worldReady(w, x, z)) return;
++    blockPut(w, x, y, z, id);
++    worldDataPut(w, worldIndex(w, x, y, z), data);
++    worldSlot(w, x >> 4, z >> 4)->unsaved = true;
++}
++
++static void relightAround(World* w, int x, int z) {
++    for (int dz = -1; dz <= 1; dz++)
++        for (int dx = -1; dx <= 1; dx++) {
++            const int cx = (x >> 4) + dx, cz = (z >> 4) + dz;
++            if (worldChunkInBounds(cx, cz) && worldChunkReady(w, cx, cz))
++                worldInitChunkLight(w, cx, cz);
++        }
++}
++
++static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
++
++// Nearest existing nether portal within 16 blocks, bottom cell.
++static bool findPortal(World* w, int x, int z, int* ox, int* oy, int* oz) {
++    int best = 0x7FFFFFFF;
++    for (int px = x - 16; px <= x + 16; px++)
++        for (int pz = z - 16; pz <= z + 16; pz++) {
++            if (px < 0 || pz < 0 || px >= WORLD_W || pz >= WORLD_D) continue;
++            for (int py = 1; py < WORLD_H; py++) {
++                if (worldBlock(w, px, py, pz) != BLOCK_PORTAL) continue;
++                if (worldData(w, px, py, pz) == PORTAL_END) continue;
++                const int d = (px - x) * (px - x) + (pz - z) * (pz - z);
++                if (d < best) { best = d; *ox = px; *oy = py; *oz = pz; }
++                break;
++            }
++        }
++    return best != 0x7FFFFFFF;
++}
++
++static int portalFloor(World* w, int x, int z) {
++    if (s_current == NETHER) {
++        for (int y = NETHER_LAVA_LEVEL + 2; y < 110; y++) {
++            const unsigned char under = worldBlock(w, x, y - 1, z);
++            if (under != BLOCK_AIR && !isLiquidId(under) &&
++                worldBlock(w, x, y, z) == BLOCK_AIR &&
++                worldBlock(w, x, y + 1, z) == BLOCK_AIR &&
++                worldBlock(w, x, y + 2, z) == BLOCK_AIR) return y;
++        }
++        return 64;
++    }
++    for (int y = WORLD_H - 1; y > 0; y--)
++        if (worldBlock(w, x, y, z) != BLOCK_AIR) return clampi(y + 1, 2, WORLD_H - 6);
++    return 64;
++}
++
++static void buildPortal(World* w, int x, int y, int z) {
++    // Standing room and a floor on both sides of the frame.
++    for (int dx = -1; dx <= 2; dx++)
++        for (int dz = -1; dz <= 1; dz++) {
++            put(w, x + dx, y - 1, z + dz, BLOCK_OBSIDIAN);
++            for (int dy = 0; dy < 3; dy++) put(w, x + dx, y + dy, z + dz, BLOCK_AIR);
++        }
++    for (int dx = -1; dx <= 2; dx++) put(w, x + dx, y + 3, z, BLOCK_OBSIDIAN);
++    for (int dy = 0; dy < 3; dy++) {
++        put(w, x - 1, y + dy, z, BLOCK_OBSIDIAN);
++        put(w, x + 2, y + dy, z, BLOCK_OBSIDIAN);
++        put(w, x,     y + dy, z, BLOCK_PORTAL, PORTAL_X);
++        put(w, x + 1, y + dy, z, BLOCK_PORTAL, PORTAL_X);
++    }
++}
++
++static void placePlayer(float x, int feetY, float z) {
++    LocalPlayer* p = g_level.player;
++    p->x = x;
++    p->y = feetY + PLAYER_EYE;
++    p->z = z;
++    p->xd = p->yd = p->zd = 0.0f;
++    p->fallDistance = 0.0f;
++    p->onFire = 0;
++    p->sleeping = false;
++}
++
++void arrive(World* w) {
++    LocalPlayer* p = g_level.player;
++    s_pending = false;
++    s_portalTicks = 0;
++    s_mustLeave = false;
++
++    if (s_how == ARRIVE_END) {
++        const int x = END_CENTER_X + 56, z = END_CENTER_Z;
++        const int y = END_SURFACE_Y + 4;
++        for (int dx = -2; dx <= 2; dx++)
++            for (int dz = -2; dz <= 2; dz++) {
++                put(w, x + dx, y - 1, z + dz, BLOCK_OBSIDIAN);
++                for (int dy = 0; dy < 3; dy++) put(w, x + dx, y + dy, z + dz, BLOCK_AIR);
++            }
++        relightAround(w, x, z);
++        p->yRot = 90.0f;   // face the middle of the island
++        placePlayer(x + 0.5f, y, z + 0.5f);
++        return;
++    }
++
++    if (s_how == ARRIVE_PORTAL) {
++        const int x = clampi((int)floorf(p->x), 8, WORLD_W - 9);
++        const int z = clampi((int)floorf(p->z), 8, WORLD_D - 9);
++        int px, py, pz;
++        if (!findPortal(w, x, z, &px, &py, &pz)) {
++            px = x; pz = z; py = portalFloor(w, x, z);
++            buildPortal(w, px, py, pz);
++            relightAround(w, px, pz);
++        }
++        s_mustLeave = true;
++        placePlayer(px + 0.5f, py, pz + 0.5f);
++        return;
++    }
++
++    // ARRIVE_SPAWN: back from the End, or respawning after a death elsewhere.
++    int x = p->hasRespawnPosition() ? p->respawnX : g_level.spawnX;
++    int y = p->hasRespawnPosition() ? p->respawnY : g_level.spawnY;
++    int z = p->hasRespawnPosition() ? p->respawnZ : g_level.spawnZ;
++    worldValidateSpawn(w, &x, &y, &z);
++    if (p->health <= 0) p->health = p->getMaxHealth();
++    placePlayer(x + 0.5f, y, z + 0.5f);
++}
++
++// ---- standing in a portal --------------------------------------------------
++
++void tickPlayer() {
++    LocalPlayer* p = g_level.player;
++    if (!p || !g_level.w || s_pending || p->health <= 0) return;
++
++    const int x = (int)floorf(p->x);
++    const int y = (int)floorf(p->y - PLAYER_EYE + 0.1f);
++    const int z = (int)floorf(p->z);
++
++    if (worldBlock(g_level.w, x, y, z) != BLOCK_PORTAL) {
++        s_portalTicks = 0;
++        s_mustLeave = false;
++        return;
++    }
++    if (s_mustLeave) return;
++
++    if (worldData(g_level.w, x, y, z) == PORTAL_END) {
++        if (s_current == END) request(OVERWORLD, ARRIVE_SPAWN);
++        else                  request(END, ARRIVE_END);
++        return;
++    }
++    if (s_current == END) return;
++
++    const int wait = p->inventory->isCreative() ? 10 : 80;
++    if (++s_portalTicks == 1) guiChatMessage("The portal is pulling you in...");
++    if (s_portalTicks >= wait)
++        request(s_current == NETHER ? OVERWORLD : NETHER, ARRIVE_PORTAL);
++}
++
++// ---- lighting portals ------------------------------------------------------
++
++static void fill(World* w, int x, int y, int z, unsigned char data) {
++    worldSetBlockAndData(w, x, y, z, BLOCK_PORTAL, data);
++    worldRebuildAroundNow(w, x, y, z);
++}
++
++// Interior of 2..8 x 3..8 inside obsidian; corners are not needed.
++static bool lightNether(World* w, int x, int y, int z, int ax, int az) {
++    if (worldBlock(w, x, y, z) != BLOCK_AIR) return false;
++    for (int i = 0; i < 8 && worldBlock(w, x, y - 1, z) == BLOCK_AIR; i++) y--;
++    for (int i = 0; i < 8 && worldBlock(w, x - ax, y, z - az) == BLOCK_AIR; i++) { x -= ax; z -= az; }
++
++    int width = 0;
++    while (width < 9 && worldBlock(w, x + ax * width, y, z + az * width) == BLOCK_AIR &&
++           worldBlock(w, x + ax * width, y - 1, z + az * width) == BLOCK_OBSIDIAN) width++;
++    if (width < 2 || width > 8) return false;
++
++    int height = 0;
++    for (; height < 9; height++) {
++        if (worldBlock(w, x - ax, y + height, z - az) != BLOCK_OBSIDIAN) break;
++        if (worldBlock(w, x + ax * width, y + height, z + az * width) != BLOCK_OBSIDIAN) break;
++        int air = 0;
++        while (air < width && worldBlock(w, x + ax * air, y + height, z + az * air) == BLOCK_AIR) air++;
++        if (air != width) break;
++    }
++    if (height < 3 || height > 8) return false;
++    for (int i = 0; i < width; i++)
++        if (worldBlock(w, x + ax * i, y + height, z + az * i) != BLOCK_OBSIDIAN) return false;
++
++    for (int i = 0; i < width; i++)
++        for (int h = 0; h < height; h++)
++            fill(w, x + ax * i, y + h, z + az * i, ax ? PORTAL_X : PORTAL_Z);
++    return true;
++}
++
++// A flat 3x3 hole ringed by 12 glowstone blocks; (cx,cz) is its middle.
++static bool endRing(World* w, int cx, int y, int cz) {
++    for (int i = -1; i <= 1; i++) {
++        if (worldBlock(w, cx + i, y, cz - 2) != BLOCK_GLOWSTONE) return false;
++        if (worldBlock(w, cx + i, y, cz + 2) != BLOCK_GLOWSTONE) return false;
++        if (worldBlock(w, cx - 2, y, cz + i) != BLOCK_GLOWSTONE) return false;
++        if (worldBlock(w, cx + 2, y, cz + i) != BLOCK_GLOWSTONE) return false;
++        for (int j = -1; j <= 1; j++) {
++            const unsigned char in = worldBlock(w, cx + i, y, cz + j);
++            if (in != BLOCK_AIR && in != BLOCK_FIRE) return false;
++        }
++    }
++    return true;
++}
++
++bool tryLight(World* w, int x, int y, int z) {
++    if (s_current != END) {
++        for (int dx = -1; dx <= 1; dx++)
++            for (int dz = -1; dz <= 1; dz++) {
++                if (!endRing(w, x + dx, y, z + dz)) continue;
++                for (int i = -1; i <= 1; i++)
++                    for (int j = -1; j <= 1; j++) fill(w, x + dx + i, y, z + dz + j, PORTAL_END);
++                worldUpdateLights(w);
++                return true;
++            }
++        if (lightNether(w, x, y, z, 1, 0) || lightNether(w, x, y, z, 0, 1)) {
++            worldUpdateLights(w);
++            return true;
++        }
++    }
++    return false;
++}
++
++}
+diff --git a/src/world/level/dimension/dimension.h b/src/world/level/dimension/dimension.h
+new file mode 100644
+index 0000000..c87561a
+--- /dev/null
++++ b/src/world/level/dimension/dimension.h
+@@ -0,0 +1,41 @@
++#ifndef MCPSP_WORLD_DIMENSION_H
++#define MCPSP_WORLD_DIMENSION_H
++
++#include <stddef.h>
++
++struct World;
++
++// Nether and End support. The overworld lives in the save folder itself, the
++// other two in DIM-1/ and DIM1/ inside it, each with its own chunks.dat and
++// entities.dat. level.dat (player, time, current dimension) stays at the root.
++namespace Dimension {
++
++enum { NETHER = -1, OVERWORLD = 0, END = 1 };
++
++// Data value of a BLOCK_PORTAL cell.
++enum { PORTAL_X = 0, PORTAL_Z = 1, PORTAL_END = 2 };
++
++enum Arrival { ARRIVE_PORTAL, ARRIVE_END, ARRIVE_SPAWN };
++
++int  current();
++void set(int dim);
++
++// Folder holding the chunks and entities of `dim`; creates it if needed.
++void folder(const char* root, int dim, char* out, size_t cap);
++
++// A trip is requested on the main thread; the game saves, unloads, loads the
++// target dimension and then calls arrive().
++void request(int dim, Arrival how);
++bool pending();
++int  target();
++void cancel();
++void arrive(World* w);
++
++void tickPlayer();
++
++// Flint and steel used on air cell (x,y,z). True if a portal was lit.
++bool tryLight(World* w, int x, int y, int z);
++
++}
++
++#endif
+diff --git a/src/world/level/dimension/dimension_gen.cpp b/src/world/level/dimension/dimension_gen.cpp
+new file mode 100644
+index 0000000..1d09266
+--- /dev/null
++++ b/src/world/level/dimension/dimension_gen.cpp
+@@ -0,0 +1,112 @@
++#include "world/level/dimension/dimension_gen.h"
++#include "world/level/chunk/chunk.h"
++
++#include <math.h>
++#include <string.h>
++
++namespace {
++
++const int SIZE = 256;
++
++float hash3(unsigned int seed, int x, int y, int z) {
++    unsigned int h = seed + (unsigned int)x * 374761393u + (unsigned int)y * 668265263u
++                   + (unsigned int)z * 2147483647u;
++    h = (h ^ (h >> 13)) * 1274126177u;
++    h ^= h >> 16;
++    return (float)(h & 0xFFFF) / 32767.5f - 1.0f;
++}
++
++float smooth(float t) { return t * t * (3.0f - 2.0f * t); }
++float mix(float a, float b, float t) { return a + (b - a) * t; }
++
++// Value noise in -1..1. Inputs are never negative here.
++float noise3(unsigned int seed, float x, float y, float z) {
++    int xi = (int)x, yi = (int)y, zi = (int)z;
++    float tx = smooth(x - xi), ty = smooth(y - yi), tz = smooth(z - zi);
++    float a = mix(hash3(seed, xi, yi, zi),         hash3(seed, xi + 1, yi, zi), tx);
++    float b = mix(hash3(seed, xi, yi + 1, zi),     hash3(seed, xi + 1, yi + 1, zi), tx);
++    float c = mix(hash3(seed, xi, yi, zi + 1),     hash3(seed, xi + 1, yi, zi + 1), tx);
++    float d = mix(hash3(seed, xi, yi + 1, zi + 1), hash3(seed, xi + 1, yi + 1, zi + 1), tx);
++    return mix(mix(a, b, ty), mix(c, d, ty), tz);
++}
++
++}
++
++void netherColumn(long seedL, int x, int z, unsigned char* col) {
++    const unsigned int seed = (unsigned int)seedL ^ 0x4E455448u;
++    memset(col, BLOCK_AIR, CHUNK_SY);
++
++    // The world has a fixed size: wall it in so the void past the edge is unseen.
++    if (x <= 0 || z <= 0 || x >= SIZE - 1 || z >= SIZE - 1) {
++        memset(col, BLOCK_BEDROCK, CHUNK_SY);
++        return;
++    }
++
++    for (int y = 1; y < CHUNK_SY - 1; y++) {
++        float n = noise3(seed, x / 22.0f, y / 14.0f, z / 22.0f) * 0.75f
++                + noise3(seed + 1, x / 8.0f, y / 8.0f, z / 8.0f) * 0.25f;
++        // Solid floor and ceiling, open middle.
++        float floorBias = y < 32 ? (32 - y) / 40.0f : 0.0f;
++        float roofBias  = y > 92 ? (y - 92) / 24.0f : 0.0f;
++        // Solid slabs top and bottom: uniform sections cost no memory.
++        if (y < 16 || y >= 112) { col[y] = BLOCK_NETHERRACK; continue; }
++        if (n + floorBias + roofBias > 0.08f) col[y] = BLOCK_NETHERRACK;
++        else if (y <= NETHER_LAVA_LEVEL)      col[y] = BLOCK_CALM_LAVA;
++    }
++
++    // Gravel beaches around the lava sea.
++    if (noise3(seed + 2, x / 12.0f, 0.5f, z / 12.0f) > 0.5f)
++        for (int y = NETHER_LAVA_LEVEL - 2; y <= NETHER_LAVA_LEVEL + 3; y++)
++            if (col[y] == BLOCK_NETHERRACK) col[y] = BLOCK_GRAVEL;
++
++    // Glowstone clusters hanging from ceilings.
++    for (int y = CHUNK_SY - 8; y > NETHER_LAVA_LEVEL + 12; y--) {
++        if (col[y] != BLOCK_NETHERRACK || col[y - 1] != BLOCK_AIR) continue;
++        float g = noise3(seed + 3, x / 4.0f, y / 6.0f, z / 4.0f);
++        if (g < 0.55f) continue;
++        int len = 1 + (int)((g - 0.55f) * 10.0f);
++        for (int i = 1; i <= len && col[y - i] == BLOCK_AIR; i++) col[y - i] = BLOCK_GLOWSTONE;
++    }
++
++    col[0] = BLOCK_BEDROCK;
++    col[CHUNK_SY - 1] = BLOCK_NETHERRACK;
++}
++
++void endColumn(long seedL, int x, int z, unsigned char* col) {
++    const unsigned int seed = (unsigned int)seedL ^ 0x00454E44u;
++    memset(col, BLOCK_AIR, CHUNK_SY);
++
++    const int dx = x - END_CENTER_X, dz = z - END_CENTER_Z;
++    const float d = sqrtf((float)(dx * dx + dz * dz));
++    const float edge = END_ISLAND_R + noise3(seed, x / 16.0f, 0.5f, z / 16.0f) * 8.0f;
++
++    if (d < edge) {
++        const float k = 1.0f - (d / edge) * (d / edge);
++        const int top = END_SURFACE_Y + (int)(noise3(seed + 1, x / 20.0f, 0.5f, z / 20.0f) * 3.0f * k);
++        const int depth = 2 + (int)(k * (22.0f + noise3(seed + 2, x / 9.0f, 0.5f, z / 9.0f) * 8.0f));
++        // Sandstone stands in for End stone, which this block set does not have.
++        for (int y = top - depth; y <= top; y++) col[y] = BLOCK_SANDSTONE;
++    }
++
++    // Eight obsidian pillars in a ring.
++    for (int i = 0; i < 8; i++) {
++        const float a = i * 0.78539816f + 0.39269908f;
++        const int px = END_CENTER_X + (int)(cosf(a) * 42.0f);
++        const int pz = END_CENTER_Z + (int)(sinf(a) * 42.0f);
++        const int r = 2 + (i & 1);
++        const int ex = x - px, ez = z - pz;
++        if (ex * ex + ez * ez > r * r) continue;
++        const int h = 74 + ((i * 5) % 8) * 4;
++        for (int y = END_SURFACE_Y - 6; y <= h; y++) col[y] = BLOCK_OBSIDIAN;
++        if (ex == 0 && ez == 0) col[h + 1] = BLOCK_GLOWSTONE;
++    }
++
++    // Exit portal in the middle: bedrock bowl with a 3x3 portal.
++    const int ax = dx < 0 ? -dx : dx, az = dz < 0 ? -dz : dz;
++    if (ax <= 2 && az <= 2) {
++        for (int y = END_SURFACE_Y - 2; y <= END_SURFACE_Y; y++) col[y] = BLOCK_BEDROCK;
++        for (int y = END_SURFACE_Y + 1; y < END_SURFACE_Y + 8; y++) col[y] = BLOCK_AIR;
++        if (ax <= 1 && az <= 1) col[END_SURFACE_Y + 1] = BLOCK_PORTAL;
++        else if (ax + az < 4)   col[END_SURFACE_Y + 1] = BLOCK_BEDROCK;
++    }
++}
+diff --git a/src/world/level/dimension/dimension_gen.h b/src/world/level/dimension/dimension_gen.h
+new file mode 100644
+index 0000000..62ab0e5
+--- /dev/null
++++ b/src/world/level/dimension/dimension_gen.h
+@@ -0,0 +1,18 @@
++#ifndef MCPSP_WORLD_DIMENSION_GEN_H
++#define MCPSP_WORLD_DIMENSION_GEN_H
++
++// Pure terrain generators for the Nether and the End. Each call fills one
++// 128-high column from the seed and world coordinates only, so the result does
++// not depend on the order chunks are generated in. No PSP dependencies.
++
++#define NETHER_LAVA_LEVEL 31
++
++#define END_CENTER_X 128
++#define END_CENTER_Z 128
++#define END_ISLAND_R 72
++#define END_SURFACE_Y 56
++
++void netherColumn(long seed, int x, int z, unsigned char* col);
++void endColumn(long seed, int x, int z, unsigned char* col);
++
++#endif
+diff --git a/src/world/level/levelgen/feature_flower.cpp b/src/world/level/levelgen/feature_flower.cpp
+index f1c7409..d97bb23 100644
+--- a/src/world/level/levelgen/feature_flower.cpp
++++ b/src/world/level/levelgen/feature_flower.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "world/level/levelgen/features.h"
+ #include "world/level/levelgen/mcpegen.h"
+ #include "world/level/levelgen/Random.h"
+@@ -84,6 +85,7 @@ void pumpkinFeature(World* w, Random& random, int x, int y, int z) {
+ }
+ 
+ void worldPlaceFlowers(World* w) {
++    if (Dimension::current() != Dimension::OVERWORLD) { g_pendingFlowers.clear(); return; }
+     for (size_t i = 0; i < g_pendingFlowers.size(); i++) {
+         const PendingFlower& f = g_pendingFlowers[i];
+ 
+diff --git a/src/world/level/levelgen/feature_mushroom.cpp b/src/world/level/levelgen/feature_mushroom.cpp
+index 7ecbba4..1d0ec7c 100644
+--- a/src/world/level/levelgen/feature_mushroom.cpp
++++ b/src/world/level/levelgen/feature_mushroom.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "world/level/levelgen/features.h"
+ #include "world/level/levelgen/mcpegen.h"
+ #include "world/level/levelgen/Random.h"
+@@ -28,6 +29,7 @@ void mushroomFeature(World* w, Random& random, int x, int y, int z, unsigned cha
+ }
+ 
+ void worldPlaceMushrooms(World* w) {
++    if (Dimension::current() != Dimension::OVERWORLD) { g_pendingMushrooms.clear(); return; }
+     for (size_t i = 0; i < g_pendingMushrooms.size(); i++) {
+         const PendingMushroom& m = g_pendingMushrooms[i];
+         if (worldBlock(w, m.x, m.y, m.z) != BLOCK_AIR) continue;
+diff --git a/src/world/level/levelgen/level_source.cpp b/src/world/level/levelgen/level_source.cpp
+index 8930efb..22a44df 100644
+--- a/src/world/level/levelgen/level_source.cpp
++++ b/src/world/level/levelgen/level_source.cpp
+@@ -5,6 +5,9 @@
+ #include "world/level/levelgen/gen_features.h"
+ #include "world/level/storage/level_storage.h"
+ 
++#include "world/level/dimension/dimension.h"
++#include "world/level/dimension/dimension_gen.h"
++
+ #include <cstring>
+ 
+ void LevelSource::edgeColumn(unsigned char* col, int* skyFromY) const {
+@@ -91,6 +94,51 @@ public:
+     const char* label() const { return "Sky"; }
+ };
+ 
++// Everything the Nether and the End share.
++class OtherLevelSource : public LevelSource {
++public:
++    void buildTerrain(World* w, long ) { worldGenerateWindow(w); }
++    void buildChunk(World* w, int cx, int cz) {
++        unsigned char col[WORLD_H];
++        const long seed = LevelStorage::getActiveSeed();
++        for (int gz = cz * CHUNK_SZ; gz < cz * CHUNK_SZ + CHUNK_SZ; gz++)
++            for (int gx = cx * CHUNK_SX; gx < cx * CHUNK_SX + CHUNK_SX; gx++) {
++                column(seed, gx, gz, col);
++                worldSlot(w, cx, cz)->unsaved = true;
++                blockColumnPut(w, gx, gz, col);
++                for (int y = 0; y < WORLD_H; y++)
++                    if (col[y] == BLOCK_PORTAL)
++                        worldSetDataNoUpdate(w, gx, y, gz, Dimension::PORTAL_END);
++            }
++        blockChunkCompact(w, cx, cz);
++    }
++    virtual void column(long seed, int x, int z, unsigned char* col) = 0;
++    void edgeColumn(unsigned char* col, int* skyFromY) const {
++        std::memset(col, BLOCK_AIR, WORLD_H);
++        *skyFromY = 0;
++    }
++    bool supportsGenFeatures() const { return false; }
++    bool worldTypeHasBedrockFog() const { return false; }
++    float clearColorScale() const { return 1.0f; }
++    float horizonHeight() const { return 0.0f; }
++};
++
++class NetherLevelSource : public OtherLevelSource {
++public:
++    void column(long seed, int x, int z, unsigned char* col) { netherColumn(seed, x, z, col); }
++    const char* label() const { return "Nether"; }
++};
++
++class EndLevelSource : public OtherLevelSource {
++public:
++    void column(long seed, int x, int z, unsigned char* col) { endColumn(seed, x, z, col); }
++    bool spawnsMobs() const { return false; }
++    const char* label() const { return "End"; }
++};
++
++NetherLevelSource s_nether;
++EndLevelSource    s_end;
++
+ RandomLevelSource s_random;
+ FlatLevelSource   s_flat;
+ SkyLevelSource    s_sky;
+@@ -105,6 +153,10 @@ LevelSource& levelSourceFor(int worldType) {
+ }
+ 
+ void activeBorderColumn(unsigned char* col, int* skyFromY) {
++    if (Dimension::current() != Dimension::OVERWORLD) {
++        activeLevelSource().edgeColumn(col, skyFromY);
++        return;
++    }
+ 
+     switch (LevelStorage::getActiveBorder()) {
+         case LevelStorage::WORLD_BORDER_OCEAN:     levelSourceFor(WORLD_TYPE_OLD).edgeColumn(col, skyFromY);  return;
+@@ -115,5 +167,7 @@ void activeBorderColumn(unsigned char* col, int* skyFromY) {
+ }
+ 
+ LevelSource& activeLevelSource() {
++    if (Dimension::current() == Dimension::NETHER) return s_nether;
++    if (Dimension::current() == Dimension::END)    return s_end;
+     return levelSourceFor(LevelStorage::getActiveWorldType());
+ }
+diff --git a/src/world/level/liquid.cpp b/src/world/level/liquid.cpp
+index 4e6940d..1bae282 100644
+--- a/src/world/level/liquid.cpp
++++ b/src/world/level/liquid.cpp
+@@ -16,7 +16,8 @@ extern Level g_level;
+ #include "util/prof.h"
+ 
+ bool liquidStopsWater(unsigned char id) {
+-    return id == BLOCK_REEDS || isSign(id) || isLadder(id) || id == BLOCK_DOOR_WOOD;
++    return id == BLOCK_REEDS || isSign(id) || isLadder(id) || id == BLOCK_DOOR_WOOD ||
++           id == BLOCK_PORTAL;
+ }
+ 
+ static bool isWaterBlocking(const World* w, int x, int y, int z) {
+diff --git a/src/world/level/mob_spawner.cpp b/src/world/level/mob_spawner.cpp
+index bac6262..f942bd7 100644
+--- a/src/world/level/mob_spawner.cpp
++++ b/src/world/level/mob_spawner.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "world/level/mob_spawner.h"
+ #include "world/level/level.h"
+ #include "world/level/world.h"
+@@ -38,6 +39,10 @@ static const int MONSTER_COUNT = (int)(sizeof(MONSTER_TABLE) / sizeof(MONSTER_TA
+ 
+ static const int MONSTER_TOTAL_WEIGHT = 30;
+ 
++static const SpawnEntry NETHER_TABLE[] = {
++    { EntityTypes::IdPigZombie, MONSTER_TOTAL_WEIGHT, 2, 4 },
++};
++
+ static const int MIN_SPAWN_DISTANCE = 24;
+ 
+ static const int MAX_SPAWN_CLUSTER = 4;
+@@ -199,7 +204,9 @@ static void spawnMonsters(Level* level) {
+                 if (level->getNearestPlayer(xx, yy, zz, (float)MIN_SPAWN_DISTANCE)) continue;
+ 
+                 if (!type) {
+-                    type = &pickWeighted(MONSTER_TABLE, MONSTER_COUNT, MONSTER_TOTAL_WEIGHT, s_rng);
++                    type = Dimension::current() == Dimension::NETHER
++                         ? &NETHER_TABLE[0]
++                         : &pickWeighted(MONSTER_TABLE, MONSTER_COUNT, MONSTER_TOTAL_WEIGHT, s_rng);
+ 
+                     int typeMax = (int)(1.5f * type->weight * MobCategory::monster.maxPerLevel)
+                                   / MONSTER_TOTAL_WEIGHT;
+@@ -227,7 +234,7 @@ void populateInitial(Level* level) {
+ 
+     if (!level->player || level->player->inventory->isCreative()) return;
+ 
+-    if (!activeLevelSource().spawnsMobs()) return;
++    if (!activeLevelSource().spawnsMobs() || Dimension::current() != Dimension::OVERWORLD) return;
+ 
+     s_rng.setSeed(worldSeed());
+     const float CREATURE_PROBABILITY = 0.08f;
+@@ -287,7 +294,7 @@ void tick(Level* level, bool spawnEnemies, bool spawnFriendlies) {
+ 
+     if (!activeLevelSource().spawnsMobs()) return;
+ 
+-    if (spawnFriendlies) spawnCreatures(level);
++    if (spawnFriendlies && Dimension::current() == Dimension::OVERWORLD) spawnCreatures(level);
+     if (spawnEnemies)    spawnMonsters(level);
+ }
+ 
+diff --git a/src/world/level/storage/level_storage.cpp b/src/world/level/storage/level_storage.cpp
+index 94a9cca..6a120ee 100644
+--- a/src/world/level/storage/level_storage.cpp
++++ b/src/world/level/storage/level_storage.cpp
+@@ -1,3 +1,4 @@
++#include "world/level/dimension/dimension.h"
+ #include "world/level/storage/level_storage.h"
+ #include "platform/power.h"
+ #include "world/level/level.h"
+@@ -230,6 +231,7 @@ static bool saveLevelDat(World* w, const char* absDir, long seed, int gameType,
+     CompoundTag root;
+     root.putLong("RandomSeed", (long long)seed);
+     root.putInt("GameType", gameType);
++    root.putInt("Dimension", Dimension::current());
+ 
+     root.putInt("SpawnX", g_level.spawnX);
+     root.putInt("SpawnY", g_level.spawnY);
+@@ -471,14 +473,27 @@ bool save(World* w, const char* absDir, long seed, int gameType, const char* lev
+             for (int si = 0; si < N_SECTIONS; si++) w->chunks[i].sec[si].dirty = true;
+         }
+     }
+-    chunkStorageInit(absDir);
++    char dimDir[360];
++    Dimension::folder(absDir, Dimension::current(), dimDir, sizeof(dimDir));
++    chunkStorageInit(dimDir);
+     saveChunks(w, !fullSave);
+     bool ok = saveLevelDat(w, absDir, seed, gameType, levelName);
+-    saveEntities(w, absDir);
++    saveEntities(w, dimDir);
+     return ok;
+ }
+ 
+ bool loadedValidPlayerPos() { return g_loadedPlayerPos; }
++void markPlayerPosValid() { g_loadedPlayerPos = true; }
++
++int readDimension(const char* absDir) {
++    int dim = 0;
++    if (CompoundTag* tag = readDatFile(absDir, "level.dat", 8)) {
++        if (tag->contains("Dimension")) dim = tag->getInt("Dimension");
++        tag->deleteChildren();
++        delete tag;
++    }
++    return dim;
++}
+ 
+ void applyLoadedHotbar() {
+     if (!g_level.player->inventory->isCreative()) {
+@@ -523,7 +538,9 @@ bool load(World* w, const char* absDir, long* outSeed, int* outGameType) {
+     if (levelSourceFor(s_activeWorldType).supportsGenFeatures())
+         worldGenInit(outSeed ? *outSeed : 0, s_activeGenMask);
+ 
+-    chunkStorageInit(absDir);
++    char dimDir[360];
++    Dimension::folder(absDir, Dimension::current(), dimDir, sizeof(dimDir));
++    chunkStorageInit(dimDir);
+ 
+     loadChunks(w, Mth::floor(g_level.player->x) >> 4, Mth::floor(g_level.player->z) >> 4);
+     g_terrainProgress = 60;
+@@ -535,7 +552,7 @@ bool load(World* w, const char* absDir, long* outSeed, int* outGameType) {
+     w->lightReady = true;
+ 
+     worldUpdateSkyDarken(w);
+-    loadEntities(w, absDir);
++    loadEntities(w, dimDir);
+     return true;
+ }
+ 
+diff --git a/src/world/level/storage/level_storage.h b/src/world/level/storage/level_storage.h
+index e00a807..b7cdf5b 100644
+--- a/src/world/level/storage/level_storage.h
++++ b/src/world/level/storage/level_storage.h
+@@ -19,6 +19,9 @@ bool load(World* w, const char* absDir, long* outSeed, int* outGameType);
+ void applyLoadedHotbar();
+ 
+ bool loadedValidPlayerPos();
++void markPlayerPosValid();
++
++int readDimension(const char* absDir);
+ 
+ bool readInfo(const char* absDir, char* nameOut, int nameCap, int* outGameType, long* outSeed);
+ 
+diff --git a/src/world/level/storage/worldlist.cpp b/src/world/level/storage/worldlist.cpp
+index 5bac6e8..359ce63 100644
+--- a/src/world/level/storage/worldlist.cpp
++++ b/src/world/level/storage/worldlist.cpp
+@@ -214,12 +214,7 @@ bool worldListCreate(WorldList* list, const char* inName, char* outName, int gam
+     return true;
+ }
+ 
+-bool worldListDelete(WorldList* list, int index) {
+-    if (index < 0 || index >= list->count)
+-        return false;
+-
+-    char dirRel[320];
+-    snprintf(dirRel, sizeof(dirRel), "saves/%s", list->names[index]);
++static void deleteFiles(const char* dirRel) {
+     char dirFull[320];
+     snprintf(dirFull, sizeof(dirFull), "%s", savePath(dirRel));
+ 
+@@ -238,7 +233,21 @@ bool worldListDelete(WorldList* list, int index) {
+         }
+         sceIoDclose(d);
+     }
+-    sceIoRmdir(dirFull);
++    sceIoRmdir(savePath(dirRel));
++}
++
++bool worldListDelete(WorldList* list, int index) {
++    if (index < 0 || index >= list->count)
++        return false;
++
++    char dirRel[320];
++    snprintf(dirRel, sizeof(dirRel), "saves/%s", list->names[index]);
++    const char* const sub[] = { "/DIM-1", "/DIM1", "" };
++    for (int i = 0; i < 3; i++) {
++        char rel[336];
++        snprintf(rel, sizeof(rel), "%s%s", dirRel, sub[i]);
++        deleteFiles(rel);
++    }
+ 
+     for (int i = index; i < list->count - 1; i++) {
+         strcpy(list->names[i], list->names[i + 1]);
+diff --git a/src/world/level/tile/material.cpp b/src/world/level/tile/material.cpp
+index 7a825f1..6db2799 100644
+--- a/src/world/level/tile/material.cpp
++++ b/src/world/level/tile/material.cpp
+@@ -70,7 +70,7 @@ const Material& materialOf(unsigned char id) {
+ 
+         case BLOCK_TORCH: case BLOCK_LADDER: case BLOCK_RAIL: case BLOCK_GOLDEN_RAIL:
+             return Material::decoration;
+-        case BLOCK_GLASS: case BLOCK_GLOWSTONE: case BLOCK_GLASS_PANE:
++        case BLOCK_GLASS: case BLOCK_GLOWSTONE: case BLOCK_GLASS_PANE: case BLOCK_PORTAL:
+             return Material::glass;
+         case BLOCK_TNT:
+             return Material::explosive;
+diff --git a/src/world/level/tile/tile.cpp b/src/world/level/tile/tile.cpp
+index 19e4e65..c47ad2a 100644
+--- a/src/world/level/tile/tile.cpp
++++ b/src/world/level/tile/tile.cpp
+@@ -1,4 +1,5 @@
+ 
++#include "world/level/dimension/dimension.h"
+ #include "world/level/tile/tile.h"
+ #include "world/level/tile/material.h"
+ #include "world/level/tile/tiles.h"
+@@ -463,6 +464,11 @@ void Tile::getTexture(unsigned char data, int f, int* col, int* row, unsigned in
+         case BLOCK_LAPIS_BLOCK:  *col = 0; *row = 9;  break;
+         case BLOCK_SNOW_BLOCK:   *col = 2; *row = 4;  break;
+         case BLOCK_NETHERRACK:   *col = 7; *row = 6;  break;
++        // Tinted ice: the atlas has no portal tile of its own.
++        case BLOCK_PORTAL:
++            *col = 3; *row = 4;
++            *tint = (data == Dimension::PORTAL_END) ? 0xFF302010u : 0xFFE030A0u;
++            break;
+         case BLOCK_GLOWSTONE:    *col = 9; *row = 6;  break;
+ 
+         case BLOCK_SPONGE:       *col = 0; *row = 3;  break;
+@@ -549,6 +555,10 @@ struct BedTile : Tile { BedTile(unsigned char i) : Tile(i) {}
+ 
+         if ((bdata & 4) && !p->isSleeping())
+             worldSetData(w, bx, by, bz, (unsigned char)(bdata & ~4));
++        if (Dimension::current() != Dimension::OVERWORLD) {
++            guiChatMessage("You can't sleep here");
++            return true;
++        }
+         int r = p->startSleepInBed(bx, by, bz);
+         if (r == Player::BED_OK)
+             worldSetData(w, bx, by, bz, (unsigned char)(worldData(w, bx, by, bz) | 4));
+@@ -1242,7 +1252,7 @@ static bool rawSolidPhys(unsigned char id) {
+ 
+     if (id == BLOCK_CACTUS) return false;
+     if (id == BLOCK_TOPSNOW || id == BLOCK_TORCH) return false;
+-    if (id == BLOCK_FIRE) return false;
++    if (id == BLOCK_FIRE || id == BLOCK_PORTAL) return false;
+     if (isSign(id)) return false;
+     if (id == BLOCK_LADDER) return false;
+     if (isRail(id)) return false;
+@@ -1266,7 +1276,7 @@ static bool rawCube(unsigned char id) {
+     return true;
+ }
+ static bool rawOpaque(unsigned char id) {
+-    return id != BLOCK_AIR && !isLiquidId(id) && id != BLOCK_ICE &&
++    return id != BLOCK_AIR && id != BLOCK_PORTAL && !isLiquidId(id) && id != BLOCK_ICE &&
+            id != BLOCK_LEAVES && id != BLOCK_GLASS && id != BLOCK_SAPLING && !isPane(id) &&
+            !isCrossShaped(id) && id != BLOCK_CACTUS && id != BLOCK_TOPSNOW && id != BLOCK_REEDS &&
+            !isSlab(id) && !isStairs(id) && id != BLOCK_FENCE && id != BLOCK_LADDER && id != BLOCK_TORCH &&
+@@ -1281,7 +1291,7 @@ static bool rawReplaceable(unsigned char id) {
+            id == BLOCK_TALLGRASS || id == BLOCK_FIRE;
+ }
+ static int rawLightOpacity(unsigned char id) {
+-    if (id == BLOCK_AIR || id == BLOCK_INVISIBLE_BEDROCK) return 0;
++    if (id == BLOCK_AIR || id == BLOCK_INVISIBLE_BEDROCK || id == BLOCK_PORTAL) return 0;
+     if (isWaterId(id) || id == BLOCK_ICE) return 3;
+     if (isLavaId(id)) return 15;
+ 
+@@ -1299,6 +1309,7 @@ static int rawLightOpacity(unsigned char id) {
+ static int rawLightEmit(unsigned char id) {
+     if (isLavaId(id) || id == BLOCK_GLOWSTONE || id == BLOCK_FIRE) return 15;
+     if (id == BLOCK_TORCH) return 14;
++    if (id == BLOCK_PORTAL) return 11;
+     if (id == BLOCK_GLOWING_OBSIDIAN) return 13;
+ 
+     if (id == BLOCK_ORE_REDSTONE_LIT) return 9;
+@@ -1551,9 +1562,30 @@ static int shapeOf(unsigned char id) {
+     return SHAPE_CUBE;
+ }
+ 
++// Vanishes when its obsidian frame is broken. The End portal needs no frame.
++struct PortalTile : Tile { PortalTile(unsigned char i) : Tile(i) {}
++    void neighborChanged(World* w, int x, int y, int z) {
++        const unsigned char data = worldData(w, x, y, z);
++        if (data == Dimension::PORTAL_END) return;
++        const int ax = (data == Dimension::PORTAL_X) ? 1 : 0, az = 1 - ax;
++        const unsigned char n[4] = {
++            worldBlock(w, x - ax, y, z - az), worldBlock(w, x + ax, y, z + az),
++            worldBlock(w, x, y - 1, z),       worldBlock(w, x, y + 1, z) };
++        for (int i = 0; i < 4; i++) {
++            if (n[i] == BLOCK_PORTAL || n[i] == BLOCK_OBSIDIAN) continue;
++            worldSetBlockAndData(w, x, y, z, BLOCK_AIR, 0);
++            worldRebuildAroundNow(w, x, y, z);
++            worldNotifyNeighborsChanged(w, x, y, z);
++            return;
++        }
++    }
++    int getResourceCount(int, Random&) { return 0; }
++};
++
+ static Tile* makeTile(unsigned char id) {
+ 
+     switch (id) {
++        case BLOCK_PORTAL:   return new PortalTile(id);
+         case BLOCK_FARMLAND: return new FarmTile(id);
+         case BLOCK_SAND: case BLOCK_GRAVEL: return new HeavyTile(id);
+         case BLOCK_COBWEB:                  return new WebTile(id);
+diff --git a/src/world/level/world.cpp b/src/world/level/world.cpp
+index 3e0d5df..47b3d73 100644
+--- a/src/world/level/world.cpp
++++ b/src/world/level/world.cpp
+@@ -1,4 +1,5 @@
+ 
++#include "world/level/dimension/dimension.h"
+ #include "world/level/world.h"
+ #include "world/level/storage/chunk_storage.h"
+ #include "world/level/chunk/chunk_cache.h"
+@@ -37,6 +38,7 @@ float worldTimeOfDay(long dayTime, float a) {
+ }
+ 
+ static int calcSkyDarken(long dayTime) {
++    if (Dimension::current() == Dimension::END) return 3;
+     float td = worldTimeOfDay(dayTime, 1.0f);
+     float br = 1.0f - (cosf(td * 2.0f * 3.14159265f) * 2.0f + 0.5f);
+     if (br < 0.0f) br = 0.0f;
+diff --git a/src/world/level/world.h b/src/world/level/world.h
+index c3ec578..f6df6eb 100644
+--- a/src/world/level/world.h
++++ b/src/world/level/world.h
+@@ -262,6 +262,8 @@ bool blockPut(World* w, int x, int y, int z, unsigned char id);
+ 
+ void blockColumnGet(const World* w, int x, int z, unsigned char* out128);
+ void blockColumnPut(World* w, int x, int z, const unsigned char* in128);
++// Frees the pages of a chunk's sections that hold a single block type.
++void blockChunkCompact(World* w, int cx, int cz);
+ unsigned int blockBytes(const World* w);
+ 
+ void blockStats(const World* w, int* uniform, int* paletted, int* raw);
